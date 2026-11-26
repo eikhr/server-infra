@@ -1,7 +1,9 @@
 # Warehouse web frontend (Create React App). Source is cloned from GitHub;
 # this build context (./warehouse) only supplies this Dockerfile + nginx.conf.
 FROM alpine/git as downloader
-RUN git clone https://github.com/ollfkaih/warehouse.git
+# Pinned (main): third-party repo, so an upstream push must not reach our build.
+RUN git clone https://github.com/ollfkaih/warehouse.git \
+ && git -C warehouse checkout 311aee617bc707bace0ebda05d91f1f25c02cbbc
 
 FROM node:16-alpine as builder
 WORKDIR /app

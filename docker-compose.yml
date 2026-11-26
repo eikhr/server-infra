@@ -10,6 +10,7 @@ services:
     command:
       - "--api"
       - "--providers.docker"
+      - "--providers.docker.endpoint=tcp://socket-proxy:2375"
       - "--providers.docker.exposedbydefault=false"
       - "--entrypoints.web.address=:80"
       - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
@@ -28,7 +29,19 @@ services:
     volumes:
       - "./data/letsencrypt:/letsencrypt"
       - "./data/traefik:/data"
-      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    # One network per app, so a compromised app can reach Traefik but not its
+    # neighbours (several of which rely on Traefik middlewares for auth).
+    networks:
+      - socket-proxy
+      - www
+      - calendar-svg
+      - groupup
+      - warehouse
+      - warehouse-webfx
+      - claude-reports
+      - entur-scraper
+      - garmin-mcp
+      - sourdough
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.traefik.rule=Host(`traefik.eikhr.no`)"
@@ -38,9 +51,24 @@ services:
       - "traefik.http.routers.traefik.middlewares=myauth"
       - "traefik.http.middlewares.myauth.basicauth.usersfile=/data/usersfile"
 
+  # Traefik is internet-facing; the raw socket's :ro does not limit the API, so
+  # a Traefik RCE with it mounted is root on the host. This exposes only the
+  # read-only container/event/version endpoints its docker provider needs.
+  socket-proxy:
+    image: tecnativa/docker-socket-proxy:v0.4.2
+    restart: unless-stopped
+    environment:
+      CONTAINERS: 1
+    volumes:
+      - "/var/run/docker.sock:/var/run/docker.sock:ro"
+    networks:
+      - socket-proxy
+
   www:
     build: https://github.com/eikhr/eikhr.github.io.git
     restart: unless-stopped
+    networks:
+      - www
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.www.rule=Host(`www.eikhr.no`)"
@@ -51,6 +79,8 @@ services:
   calendar-svg:
     build: https://github.com/eikhr/calendar-svg.git
     restart: unless-stopped
+    networks:
+      - calendar-svg
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.calendar-svg.rule=Host(`www.eikhr.no`) && Path(`/calendar.svg`)"
@@ -62,6 +92,8 @@ services:
       context: ./groupup
       dockerfile: frontend.Dockerfile
     restart: unless-stopped
+    networks:
+      - groupup
     depends_on:
       - groupup-backend
     labels:
@@ -75,6 +107,9 @@ services:
       context: ./groupup
       dockerfile: backend.Dockerfile
     restart: unless-stopped
+    networks:
+      - groupup
+      - groupup-db
     depends_on:
       - groupup-db
     labels:
@@ -82,12 +117,15 @@ services:
       - "traefik.http.routers.groupup-backend.rule=Host(`groupup.eikhr.no`) && PathPrefix(`/api`)"
       - "traefik.http.routers.groupup-backend.entrypoints=websecure"
       - "traefik.http.routers.groupup-backend.tls.certresolver=myresolver"
+      - "traefik.docker.network=server-infra_groupup"
 
   groupup-db:
     # Pinned: bare `postgres` now resolves to 18+, which changed its data-dir
     # layout and won't start against the /var/lib/postgresql/data mount below.
     image: postgres:16
     restart: unless-stopped
+    networks:
+      - groupup-db
     environment:
       POSTGRES_USER: postgres
       POSTGRES_PASSWORD: groupup
@@ -103,9 +141,11 @@ services:
   # API backend — serves only /warehouse/* (higher priority so it wins that path).
   warehouse-server:
     build:
-      context: https://github.com/ollfkaih/warehouse.git#docker-server
+      context: https://github.com/ollfkaih/warehouse.git#4a81f21d53a2a11c66444b2fc92b7292ee29459f # docker-server
       dockerfile: server.Dockerfile
     restart: unless-stopped
+    networks:
+      - warehouse
     volumes:
       - ./data/warehouse:/root/warehouse
       - /etc/localtime:/etc/localtime:ro
@@ -122,6 +162,8 @@ services:
       context: ./warehouse
       dockerfile: frontend.Dockerfile
     restart: unless-stopped
+    networks:
+      - warehouse
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.warehouse-webapp.rule=Host(`warehouse.eikhr.no`)"
@@ -135,6 +177,8 @@ services:
   warehouse-webfx:
     image: nginx:stable-alpine
     restart: unless-stopped
+    networks:
+      - warehouse-webfx
     volumes:
       - ./data/warehouse-webfx:/usr/share/nginx/html:ro
     labels:
@@ -151,6 +195,8 @@ services:
     build:
       context: ./claude-reports
     restart: unless-stopped
+    networks:
+      - claude-reports
     # /home/eik is drwxr-x---, so only uid 1000 can traverse into the mount.
     user: "1000:1000"
     read_only: true
@@ -177,6 +223,8 @@ services:
     build:
       context: /home/eik/code/entur-scraper
     restart: unless-stopped
+    networks:
+      - entur-scraper
     # Reaps the Chromium process tree.
     init: true
     mem_limit: 2g
@@ -204,8 +252,11 @@ services:
   # then `docker compose up -d garmin-mcp`. The refresh token expires if left unused for a
   # few weeks, so the healthcheck makes a real tool call to keep it rotating.
   garmin-mcp:
-    build: https://github.com/Taxuspt/garmin_mcp.git
+    # Pinned: this image holds bearer tokens for the whole Garmin account.
+    build: https://github.com/Taxuspt/garmin_mcp.git#30324f70ccb50c2570126501df17acf0b5572083
     restart: unless-stopped
+    networks:
+      - garmin-mcp
     security_opt:
       - no-new-privileges:true
     environment:
@@ -229,11 +280,11 @@ services:
       start_period: 1m
     labels:
       - "traefik.enable=true"
-      - "traefik.http.routers.garmin-mcp.rule=Host(`garmin.eikhr.no`) && PathPrefix(`/${GARMIN_MCP_PATH}`)"
+      - "traefik.http.routers.garmin-mcp.rule=Host(`garmin.eikhr.no`) && PathPrefix(`/${GARMIN_MCP_PATH:?set GARMIN_MCP_PATH in .env}`)"
       - "traefik.http.routers.garmin-mcp.entrypoints=websecure"
       - "traefik.http.routers.garmin-mcp.tls.certresolver=myresolver"
       - "traefik.http.routers.garmin-mcp.middlewares=garmin-path,anthropic-only"
-      - "traefik.http.middlewares.garmin-path.stripprefix.prefixes=/${GARMIN_MCP_PATH}"
+      - "traefik.http.middlewares.garmin-path.stripprefix.prefixes=/${GARMIN_MCP_PATH:?set GARMIN_MCP_PATH in .env}"
       # https://platform.claude.com/docs/en/api/ip-addresses
       - "traefik.http.middlewares.anthropic-only.ipallowlist.sourcerange=160.79.104.0/21"
       - "traefik.http.services.garmin-mcp.loadbalancer.server.port=8000"
@@ -241,6 +292,8 @@ services:
   sourdough:
     build: ./sourdough
     restart: unless-stopped
+    networks:
+      - sourdough
     security_opt:
       - no-new-privileges:true
     labels:
@@ -250,3 +303,29 @@ services:
       - "traefik.http.routers.sourdough.tls.certresolver=myresolver"
       - "traefik.http.routers.sourdough.priority=20"
       - "traefik.http.services.sourdough.loadbalancer.server.port=80"
+      # Norwegian alias: /surdeig[/...] -> /sourdough/[...]
+      - "traefik.http.routers.surdeig.rule=Host(`www.eikhr.no`) && (Path(`/surdeig`) || PathPrefix(`/surdeig/`))"
+      - "traefik.http.routers.surdeig.entrypoints=websecure"
+      - "traefik.http.routers.surdeig.tls.certresolver=myresolver"
+      - "traefik.http.routers.surdeig.priority=20"
+      - "traefik.http.routers.surdeig.service=sourdough"
+      - "traefik.http.routers.surdeig.middlewares=surdeig-redirect"
+      - "traefik.http.middlewares.surdeig-redirect.redirectregex.regex=^https://www\\.eikhr\\.no/surdeig/?(.*)"
+      - "traefik.http.middlewares.surdeig-redirect.redirectregex.replacement=https://www.eikhr.no/sourdough/$${1}"
+      - "traefik.http.middlewares.surdeig-redirect.redirectregex.permanent=true"
+
+networks:
+  socket-proxy:
+    internal: true
+  www:
+  calendar-svg:
+  groupup:
+  # Only the backend reaches Postgres, and Postgres reaches nothing.
+  groupup-db:
+    internal: true
+  warehouse:
+  warehouse-webfx:
+  claude-reports:
+  entur-scraper:
+  garmin-mcp:
+  sourdough:
