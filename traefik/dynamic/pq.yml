@@ -1,0 +1,56 @@
+# Post-quantum-only TLS and the routes to services that run on the host
+# network (Home Assistant, Transmission) rather than in this compose stack.
+#
+# pq-only refuses any client that cannot do the X25519MLKEM768 hybrid key
+# exchange. It is applied only to these private, tailnet-only routers:
+# public sites keep Traefik's defaults (which still prefer X25519MLKEM768) so
+# visitors on older software can connect. Needs Traefik v3 -- v2.11 rejects
+# the curve name and drops every router that references the options.
+
+tls:
+  options:
+    pq-only:
+      minVersion: VersionTLS13
+      curvePreferences:
+        - X25519MLKEM768
+
+http:
+  middlewares:
+    # Tailscale only. No LAN range: the FritzBox rewrites hairpinned traffic
+    # to the public IP, so LAN devices never arrive from 192.168.188.0/24.
+    # Tailnet devices get here via split DNS (coredns/Corefile).
+    tailnet-only:
+      ipAllowList:
+        sourceRange:
+          - 100.64.0.0/10         # Tailscale IPv4
+
+  routers:
+    homeassistant:
+      rule: Host(`ha.eikhr.no`)
+      entryPoints: [websecure]
+      middlewares: [tailnet-only]
+      service: homeassistant
+      tls:
+        certResolver: myresolver
+        options: pq-only
+
+    transmission:
+      rule: Host(`torrent.eikhr.no`)
+      entryPoints: [websecure]
+      middlewares: [tailnet-only]
+      service: transmission
+      tls:
+        certResolver: myresolver
+        options: pq-only
+
+  # 172.31.250.1 is the host's address on the host-services bridge (see
+  # docker-compose.yml). Both services bind to it instead of to the LAN.
+  services:
+    homeassistant:
+      loadBalancer:
+        servers:
+          - url: http://172.31.250.1:8123
+    transmission:
+      loadBalancer:
+        servers:
+          - url: http://172.31.250.1:9091

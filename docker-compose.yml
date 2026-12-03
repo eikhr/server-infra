@@ -1,17 +1,21 @@
 # server-infra on eik-desktop — revived 2026-07.
 # Trimmed from the original: dropped vaultwarden, filebrowser, and the duckdns
 # container (the FritzBox handles DuckDNS now). Public via FritzBox port-forward
-# 80/443 -> 192.168.188.194. Home Assistant is a separate stack, not proxied.
+# 80/443 -> 192.168.188.194. Home Assistant (/opt/homeassistant) and the
+# transmission-daemon systemd service run on the host network; Traefik reaches
+# them over the host-services bridge, tailnet only (traefik/dynamic/pq.yml).
 
 services:
 
   traefik:
-    image: traefik:v2.11
+    # v3: v2.11 cannot do the post-quantum-only TLS options in traefik/dynamic.
+    image: traefik:v3.6
     command:
       - "--api"
       - "--providers.docker"
       - "--providers.docker.endpoint=tcp://socket-proxy:2375"
       - "--providers.docker.exposedbydefault=false"
+      - "--providers.file.directory=/dynamic"
       - "--entrypoints.web.address=:80"
       - "--entrypoints.web.http.redirections.entrypoint.to=websecure"
       - "--entrypoints.web.http.redirections.entrypoint.scheme=https"
@@ -29,6 +33,7 @@ services:
     volumes:
       - "./data/letsencrypt:/letsencrypt"
       - "./data/traefik:/data"
+      - "./traefik/dynamic:/dynamic:ro"
     # One network per app, so a compromised app can reach Traefik but not its
     # neighbours (several of which rely on Traefik middlewares for auth).
     networks:
@@ -42,6 +47,7 @@ services:
       - entur-scraper
       - garmin-mcp
       - sourdough
+      - host-services
     labels:
       - "traefik.enable=true"
       - "traefik.http.routers.traefik.rule=Host(`traefik.eikhr.no`)"
@@ -314,6 +320,23 @@ services:
       - "traefik.http.middlewares.surdeig-redirect.redirectregex.replacement=https://www.eikhr.no/sourdough/$${1}"
       - "traefik.http.middlewares.surdeig-redirect.redirectregex.permanent=true"
 
+  # Serves ha.eikhr.no / torrent.eikhr.no -> the Tailscale IP to tailnet
+  # devices only (split DNS). Host network so it can bind the tailscale0
+  # address; restarts until that address exists after boot.
+  tailnet-dns:
+    image: coredns/coredns:1.12.4
+    restart: unless-stopped
+    network_mode: host
+    command: ["-conf", "/Corefile"]
+    user: "0:0"   # binds port 53; the image's nonroot user cannot
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    volumes:
+      - ./coredns/Corefile:/Corefile:ro
+
 networks:
   socket-proxy:
     internal: true
@@ -329,3 +352,12 @@ networks:
   entur-scraper:
   garmin-mcp:
   sourdough:
+  # Traefik's route to services on the host network. Fixed gateway because
+  # Home Assistant and Transmission bind to 172.31.250.1 by address.
+  host-services:
+    driver_opts:
+      com.docker.network.bridge.name: br-hostsvc
+    ipam:
+      config:
+        - subnet: 172.31.250.0/24
+          gateway: 172.31.250.1

@@ -1,0 +1,16 @@
+# Answers the private hostnames with the server's Tailscale address, so
+# tailnet devices reach them through Tailscale from anywhere (public DNS sends
+# them to the home IP, where the LAN/tailnet allowlist would refuse them).
+# Tailscale admin console: DNS > Nameservers > add 100.68.144.79 as a
+# split-DNS nameserver for ha.eikhr.no and torrent.eikhr.no.
+ha.eikhr.no torrent.eikhr.no {
+    bind 100.68.144.79
+    # IPv4 only, on purpose: Docker relays published-port IPv6 connections
+    # through docker-proxy, so Traefik would see a 172.x bridge address
+    # instead of the fd7a: tailnet address and the allowlist would refuse it.
+    # AAAA queries get an empty answer and clients fall back to IPv4.
+    hosts {
+        100.68.144.79 ha.eikhr.no torrent.eikhr.no
+    }
+    errors
+}
